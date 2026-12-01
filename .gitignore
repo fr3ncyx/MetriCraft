@@ -1,0 +1,3 @@
+/target
+*.sig
+publish-release.ps1

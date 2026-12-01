@@ -1,0 +1,505 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod model;
+mod store;
+mod youtube;
+
+use craft_theme::{ACCENT_METRICRAFT as ACCENT, Palette};
+use egui::{Align2, Color32, CornerRadius, FontId, Frame, Margin, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, Ui, pos2, vec2};
+use model::{Draft, Platform, Privacy};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use store::Accounts;
+
+#[derive(PartialEq, Clone, Copy)]
+enum View {
+    Compose,
+    Accounts,
+}
+
+enum JobState {
+    Waiting,
+    Progress(f32),
+    Done(String),
+    Failed(String),
+}
+
+enum Msg {
+    Progress(Platform, f32),
+    Done(Platform, String),
+    Failed(Platform, String),
+}
+
+const APP: &str = "MetriCraft";
+const ICON_PNG: &[u8] = include_bytes!("../../../assets/icon.png");
+const CATEGORIES: [&str; 8] = ["Sport", "Auto e veicoli", "Intrattenimento", "Musica", "Gaming", "Istruzione", "Comicità", "Persone e blog"];
+
+/// Segoe UI (testo, simboli, emoji) come font principale su Windows.
+fn install_fonts(ctx: &egui::Context) {
+    use egui::{FontData, FontDefinitions, FontFamily};
+    use std::sync::Arc;
+    let mut fonts = FontDefinitions::default();
+    let dir = std::path::Path::new(r"C:\Windows\Fonts");
+    let mut front = Vec::new();
+    for (key, file) in [("segoe", "segoeui.ttf"), ("segoe-sym", "seguisym.ttf"), ("segoe-emoji", "seguiemj.ttf")] {
+        if let Ok(bytes) = std::fs::read(dir.join(file)) {
+            fonts.font_data.insert(key.into(), Arc::new(FontData::from_owned(bytes)));
+            front.push(key.to_string());
+        }
+    }
+    if let Some(list) = fonts.families.get_mut(&FontFamily::Proportional) {
+        for (i, k) in front.iter().enumerate() {
+            list.insert(i, k.clone());
+        }
+    }
+    ctx.set_fonts(fonts);
+}
+
+fn pal() -> Palette {
+    craft_theme::palette(ACCENT)
+}
+
+fn rgb(c: [u8; 3]) -> Color32 {
+    Color32::from_rgb(c[0], c[1], c[2])
+}
+
+struct MetriCraft {
+    draft: Draft,
+    logo: Option<TextureHandle>,
+    /// Piattaforma mostrata nell'anteprima.
+    preview: Platform,
+    /// Sezione delle impostazioni aperta.
+    open: Option<Platform>,
+    message: Option<String>,
+    accounts: Accounts,
+    view: View,
+    connect_rx: Option<Receiver<Result<String, String>>>,
+    account_msg: Option<(bool, String)>,
+    jobs: Vec<(Platform, JobState)>,
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+}
+
+impl MetriCraft {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        install_fonts(&cc.egui_ctx);
+        craft_theme::load_mode(APP);
+        craft_theme::apply_mode(&cc.egui_ctx, ACCENT);
+        let logo = image::load_from_memory(ICON_PNG).ok().map(|img| {
+            let img = img.to_rgba8();
+            let size = [img.width() as usize, img.height() as usize];
+            cc.egui_ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()), Default::default())
+        });
+        let (tx, rx) = channel();
+        Self { draft: Draft::default(), logo, preview: Platform::YouTube, open: Some(Platform::YouTube), message: None, accounts: Accounts::load(), view: View::Compose, connect_rx: None, account_msg: None, jobs: Vec::new(), tx, rx }
+    }
+
+    fn top_bar(&mut self, ui: &mut Ui) {
+        let p = pal();
+        let rect = ui.max_rect();
+        let painter = ui.painter();
+        let mut x = rect.min.x + 18.0;
+        if let Some(logo) = &self.logo {
+            let r = Rect::from_center_size(pos2(x + 15.0, rect.center().y), vec2(30.0, 30.0));
+            egui::Image::new((logo.id(), r.size())).paint_at(ui, r);
+            x += 40.0;
+        }
+        let w = painter.text(pos2(x, rect.center().y), Align2::LEFT_CENTER, "Metri", FontId::proportional(20.0), p.text).width();
+        painter.text(pos2(x + w, rect.center().y), Align2::LEFT_CENTER, "Craft", FontId::proportional(20.0), ACCENT);
+        painter.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0, p.border));
+        let tr = Rect::from_center_size(pos2(rect.max.x - 34.0, rect.center().y), vec2(36.0, 32.0));
+        let resp = ui.interact(tr, egui::Id::unique("theme"), Sense::click()).on_hover_text(if p.dark { "Modalità chiara" } else { "Modalità scura" });
+        ui.painter().text(tr.center(), Align2::CENTER_CENTER, if p.dark { "☀" } else { "🌙" }, FontId::proportional(17.0), p.text);
+        if resp.clicked() {
+            craft_theme::save_mode(APP, !p.dark);
+            craft_theme::apply_mode(ui.ctx(), ACCENT);
+        }
+        for (i, (v, name)) in [(View::Compose, "Nuovo post"), (View::Accounts, "Account")].into_iter().enumerate() {
+            let r = Rect::from_center_size(pos2(rect.max.x - 90.0 - 130.0 + i as f32 * 100.0 - 20.0 + 100.0 * 0.0, rect.center().y), vec2(92.0, 30.0));
+            let on = self.view == v;
+            let resp = ui.interact(r, egui::Id::unique(("tab", i)), Sense::click());
+            if on || resp.hovered() {
+                ui.painter().rect_filled(r, CornerRadius::same(6), if on { p.soft } else { p.panel_raised });
+            }
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, name, FontId::proportional(14.0), if on { ACCENT } else { p.text });
+            if resp.clicked() {
+                self.view = v;
+            }
+        }
+    }
+
+    /// Controlla i messaggi dei thread (collegamento account e pubblicazioni).
+    fn poll(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.connect_rx
+            && let Ok(r) = rx.try_recv()
+        {
+            self.connect_rx = None;
+            match r {
+                Ok(tok) => {
+                    self.accounts.youtube.refresh_token = tok;
+                    self.account_msg = Some(match self.accounts.save() {
+                        Ok(()) => (true, "YouTube collegato.".into()),
+                        Err(e) => (false, format!("Collegato, ma non riesco a salvare: {e}")),
+                    });
+                }
+                Err(e) => self.account_msg = Some((false, e)),
+            }
+        }
+        while let Ok(m) = self.rx.try_recv() {
+            let (pf, st) = match m {
+                Msg::Progress(pf, f) => (pf, JobState::Progress(f)),
+                Msg::Done(pf, u) => (pf, JobState::Done(u)),
+                Msg::Failed(pf, e) => (pf, JobState::Failed(e)),
+            };
+            if let Some(j) = self.jobs.iter_mut().find(|j| j.0 == pf) {
+                j.1 = st;
+            }
+        }
+        if self.connect_rx.is_some() || self.jobs.iter().any(|j| matches!(j.1, JobState::Waiting | JobState::Progress(_))) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
+    }
+
+    fn publish(&mut self) {
+        self.message = None;
+        let Some(video) = self.draft.video.clone() else { return };
+        self.jobs = Platform::ALL.into_iter().filter(|p| self.draft.is_on(*p)).map(|p| (p, JobState::Waiting)).collect();
+        for (pf, st) in self.jobs.iter_mut() {
+            match pf {
+                Platform::YouTube if self.accounts.youtube.connected() => {
+                    let (acc, draft, tx, video) = (self.accounts.youtube.clone(), self.draft.clone(), self.tx.clone(), video.clone());
+                    std::thread::spawn(move || {
+                        let mut last = -1.0f32;
+                        let r = youtube::upload(&acc, &draft, &video, &mut |d, t| {
+                            let f = if t == 0 { 0.0 } else { d as f32 / t as f32 };
+                            if f - last >= 0.01 || f >= 1.0 {
+                                last = f;
+                                let _ = tx.send(Msg::Progress(Platform::YouTube, f));
+                            }
+                        });
+                        let _ = tx.send(match r {
+                            Ok(u) => Msg::Done(Platform::YouTube, u),
+                            Err(e) => Msg::Failed(Platform::YouTube, e),
+                        });
+                    });
+                }
+                Platform::YouTube => *st = JobState::Failed("YouTube non è collegato: apri la scheda Account.".into()),
+                other => *st = JobState::Failed(format!("{} non è ancora collegabile in questa versione.", other.name())),
+            }
+        }
+    }
+
+    fn accounts_view(&mut self, ui: &mut Ui) {
+        let p = pal();
+        ui.heading("Account");
+        ui.label(RichText::new("Le credenziali restano solo su questo PC (%APPDATA%\\MetriCraft).").color(p.text_dim));
+        ui.add_space(12.0);
+        Frame::new().fill(p.panel_raised).stroke(Stroke::new(1.0, p.border)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(14)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("YouTube").strong().size(16.0));
+                let (txt, col) = if self.accounts.youtube.connected() { ("Collegato", Color32::from_rgb(0x2e, 0xa0, 0x5a)) } else { ("Non collegato", p.text_dim) };
+                ui.label(RichText::new(txt).color(col));
+            });
+            ui.add_space(6.0);
+            let busy = self.connect_rx.is_some();
+            egui::Grid::new("yt_acc").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
+                ui.label("ID client");
+                ui.add(egui::TextEdit::singleline(&mut self.accounts.youtube.client_id).desired_width(420.0).hint_text("xxxx.apps.googleusercontent.com"));
+                ui.end_row();
+                ui.label("Segreto client");
+                ui.add(egui::TextEdit::singleline(&mut self.accounts.youtube.client_secret).password(true).desired_width(420.0));
+                ui.end_row();
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let label = if busy { "In attesa del browser…" } else if self.accounts.youtube.connected() { "Ricollega" } else { "Collega YouTube" };
+                if ui.add_enabled(!busy, egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(ACCENT).min_size(vec2(150.0, 30.0))).clicked() {
+                    let (id, sec) = (self.accounts.youtube.client_id.clone(), self.accounts.youtube.client_secret.clone());
+                    let (tx, rx) = channel();
+                    self.connect_rx = Some(rx);
+                    self.account_msg = None;
+                    let _ = self.accounts.save();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(youtube::connect(&id, &sec));
+                    });
+                }
+                if self.accounts.youtube.connected() && ui.button("Scollega").clicked() {
+                    self.accounts.youtube.refresh_token.clear();
+                    let _ = self.accounts.save();
+                    self.account_msg = Some((true, "YouTube scollegato.".into()));
+                }
+            });
+            if busy {
+                ui.label(RichText::new("Completa l'accesso nella finestra del browser. Se compare «Google non ha verificato questa app»: Avanzate → Vai a MetriCraft.").small().color(p.text_dim));
+            }
+            if let Some((ok, m)) = &self.account_msg {
+                ui.label(RichText::new(m).color(if *ok { Color32::from_rgb(0x2e, 0xa0, 0x5a) } else { Color32::from_rgb(0xe8, 0x6a, 0x6a) }));
+            }
+        });
+        ui.add_space(8.0);
+        for (name, note) in [("TikTok", "In arrivo: serve prima l'app su TikTok for Developers."), ("Instagram", "In arrivo: serve prima l'app su Meta for Developers.")] {
+            Frame::new().fill(p.panel_raised).stroke(Stroke::new(1.0, p.border)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(14)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(name).strong().size(16.0));
+                    ui.label(RichText::new(note).color(p.text_dim));
+                });
+            });
+            ui.add_space(8.0);
+        }
+    }
+
+    fn platform_chip(&mut self, ui: &mut Ui, pf: Platform) {
+        let p = pal();
+        let on = self.draft.is_on(pf);
+        let c = rgb(pf.color());
+        let text = RichText::new(format!("{}  ·  {}", pf.name(), pf.kind())).color(if on { p.text } else { p.text_dim });
+        let btn = egui::Button::new(text).fill(if on { craft_theme::mix(p.panel_raised, c, 0.18) } else { p.panel_raised }).stroke(Stroke::new(1.0, if on { c } else { p.border })).corner_radius(CornerRadius::same(14));
+        if ui.add(btn).clicked() {
+            self.draft.set_on(pf, !on);
+        }
+    }
+
+    fn section(&mut self, ui: &mut Ui, pf: Platform, body: impl FnOnce(&mut Self, &mut Ui)) {
+        let p = pal();
+        let is_open = self.open == Some(pf);
+        Frame::new().fill(p.panel_raised).stroke(Stroke::new(1.0, p.border)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(10)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let head = ui.horizontal(|ui| {
+                ui.label(RichText::new("●").color(rgb(pf.color())));
+                ui.label(RichText::new(format!("Preimpostazioni {}", pf.name())).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(if is_open { "▲" } else { "▼" }));
+            });
+            if ui.interact(head.response.rect, head.response.id.with(("sec", pf as u8)), Sense::click()).clicked() {
+                self.open = if is_open { None } else { Some(pf) };
+            }
+            if is_open {
+                ui.add_space(8.0);
+                body(self, ui);
+            }
+        });
+        ui.add_space(6.0);
+    }
+
+    fn privacy_combo(ui: &mut Ui, id: &str, v: &mut Privacy) {
+        egui::ComboBox::from_id_salt(id).selected_text(v.label()).show_ui(ui, |ui| {
+            for o in [Privacy::Public, Privacy::Unlisted, Privacy::Private] {
+                ui.selectable_value(v, o, o.label());
+            }
+        });
+    }
+
+    fn composer(&mut self, ui: &mut Ui) {
+        let p = pal();
+        ui.horizontal_wrapped(|ui| {
+            for pf in Platform::ALL {
+                self.platform_chip(ui, pf);
+            }
+        });
+        ui.add_space(10.0);
+
+        // Video
+        Frame::new().fill(p.field).stroke(Stroke::new(1.0, p.border)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(12)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                if ui.button("Scegli il video…").clicked()
+                    && let Some(f) = rfd::FileDialog::new().add_filter("Video", &["mp4", "mov", "webm", "m4v"]).pick_file()
+                {
+                    if self.draft.youtube.title.is_empty() {
+                        self.draft.youtube.title = f.file_stem().map(|s| s.to_string_lossy().chars().take(100).collect()).unwrap_or_default();
+                    }
+                    self.draft.video = Some(f);
+                }
+                match &self.draft.video {
+                    Some(v) => ui.label(RichText::new(v.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).color(p.text)),
+                    None => ui.label(RichText::new("Nessun video scelto").color(p.text_dim)),
+                };
+            });
+        });
+        ui.add_space(8.0);
+
+        // Didascalia
+        let n = self.draft.caption.chars().count();
+        ui.add(egui::TextEdit::multiline(&mut self.draft.caption).desired_rows(5).desired_width(f32::INFINITY).hint_text("Scrivi la didascalia e gli #hashtag…"));
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("{} / 30 #", self.draft.hashtags().len())).small().color(p.text_dim));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new(format!("{n} / 2000")).small().color(p.text_dim));
+            });
+        });
+        ui.add_space(10.0);
+
+        if self.draft.is_on(Platform::Instagram) {
+            self.section(ui, Platform::Instagram, |s, ui| {
+                let o = &mut s.draft.instagram;
+                egui::Grid::new("ig").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
+                    ui.label("Collaboratori");
+                    ui.add(egui::TextEdit::singleline(&mut o.collaborators).hint_text("@account, @account").desired_width(260.0));
+                    ui.end_row();
+                    ui.label("Audio del reel");
+                    ui.add(egui::TextEdit::singleline(&mut o.audio_name).hint_text("Nome del brano").desired_width(260.0));
+                    ui.end_row();
+                });
+                ui.checkbox(&mut o.show_on_feed, "Mostra Reel sul feed");
+                ui.checkbox(&mut o.ai_generated, "Contenuto generato dall'IA");
+            });
+        }
+        if self.draft.is_on(Platform::TikTok) {
+            self.section(ui, Platform::TikTok, |s, ui| {
+                let o = &mut s.draft.tiktok;
+                ui.horizontal(|ui| {
+                    ui.label("Chi può visualizzare il tuo post?");
+                    Self::privacy_combo(ui, "tt_priv", &mut o.privacy);
+                });
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut o.comments, "Consenti commenti");
+                    ui.checkbox(&mut o.duet, "Consenti il duetto");
+                    ui.checkbox(&mut o.stitch, "Consenti lo Stitch");
+                });
+                ui.checkbox(&mut o.ai_generated, "Contenuto generato dall'IA");
+                ui.checkbox(&mut o.commercial, "Contenuti commerciali");
+            });
+        }
+        if self.draft.is_on(Platform::YouTube) {
+            self.section(ui, Platform::YouTube, |s, ui| {
+                let o = &mut s.draft.youtube;
+                ui.label("Video o titolo breve");
+                ui.add(egui::TextEdit::singleline(&mut o.title).desired_width(f32::INFINITY));
+                ui.label(RichText::new(format!("{} / 100", o.title.chars().count())).small().color(pal().text_dim));
+                egui::Grid::new("yt").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
+                    ui.label("Configurazione del pubblico");
+                    egui::ComboBox::from_id_salt("yt_kids").selected_text(if o.made_for_kids { "Sì, è un video per bambini" } else { "No, non è un video destinato ai bambini" }).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut o.made_for_kids, false, "No, non è un video destinato ai bambini");
+                        ui.selectable_value(&mut o.made_for_kids, true, "Sì, è un video per bambini");
+                    });
+                    ui.end_row();
+                    ui.label("Configurazione della privacy");
+                    Self::privacy_combo(ui, "yt_priv", &mut o.privacy);
+                    ui.end_row();
+                    ui.label("Categoria");
+                    egui::ComboBox::from_id_salt("yt_cat").selected_text(o.category.clone()).show_ui(ui, |ui| {
+                        for c in CATEGORIES {
+                            ui.selectable_value(&mut o.category, c.to_string(), c);
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Aggiungi alla playlist (non ancora attivo)");
+                    ui.add(egui::TextEdit::singleline(&mut o.playlist).desired_width(260.0));
+                    ui.end_row();
+                    ui.label("Etichette");
+                    ui.add(egui::TextEdit::singleline(&mut o.tags).hint_text("separate da virgola").desired_width(260.0));
+                    ui.end_row();
+                });
+                ui.checkbox(&mut o.ai_generated, "Contenuto generato dall'IA");
+            });
+        }
+
+        // Errori
+        let errors = self.draft.errors();
+        if !errors.is_empty() {
+            Frame::new().fill(Color32::from_rgb(0x4a, 0x1f, 0x22).gamma_multiply(if p.dark { 1.0 } else { 0.25 })).stroke(Stroke::new(1.0, Color32::from_rgb(0xd0, 0x4a, 0x4a))).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(10)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(format!("⚠ {} errori", errors.len())).strong().color(Color32::from_rgb(0xe8, 0x6a, 0x6a)));
+                for (pf, m) in errors {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("●").color(rgb(pf.color())));
+                        ui.label(m);
+                    });
+                }
+            });
+            ui.add_space(8.0);
+        }
+
+        // Pubblicazione
+        ui.horizontal(|ui| {
+            ui.label("Quando");
+            ui.add(egui::TextEdit::singleline(&mut self.draft.when).hint_text("subito, oppure 2026-12-01 23:49").desired_width(200.0));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let ok = self.draft.errors().is_empty();
+                let label = if self.draft.when.trim().is_empty() { "Pubblica ora" } else { "Programma" };
+                if ui.add_enabled(ok, egui::Button::new(RichText::new(label).strong().color(Color32::WHITE)).fill(ACCENT).min_size(vec2(130.0, 32.0))).clicked() {
+                    self.publish();
+                }
+            });
+        });
+        for (pf, st) in &self.jobs {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("●").color(rgb(pf.color())));
+                ui.label(RichText::new(pf.name()).strong());
+                match st {
+                    JobState::Waiting => {
+                        ui.label("In attesa…");
+                    }
+                    JobState::Progress(f) => {
+                        ui.add(egui::ProgressBar::new(*f).desired_width(220.0).show_percentage());
+                    }
+                    JobState::Done(u) => {
+                        ui.label(RichText::new("Pubblicato").color(Color32::from_rgb(0x2e, 0xa0, 0x5a)));
+                        ui.add(egui::TextEdit::singleline(&mut u.as_str()).desired_width(260.0));
+                    }
+                    JobState::Failed(e) => {
+                        ui.label(RichText::new(e).color(Color32::from_rgb(0xe8, 0x6a, 0x6a)));
+                    }
+                }
+            });
+        }
+    }
+
+    fn preview(&mut self, ui: &mut Ui) {
+        let p = pal();
+        ui.horizontal(|ui| {
+            for pf in Platform::ALL {
+                if ui.selectable_label(self.preview == pf, pf.name()).clicked() {
+                    self.preview = pf;
+                }
+            }
+        });
+        ui.add_space(8.0);
+        let h = (ui.available_height() - 50.0).clamp(300.0, 620.0);
+        let size = vec2(h * 9.0 / 16.0, h);
+        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+        let painter = ui.painter();
+        painter.rect(rect, CornerRadius::same(14), Color32::from_rgb(0x1b, 0x1d, 0x22), Stroke::new(1.0, p.border), StrokeKind::Inside);
+        let name = self.draft.video.as_ref().and_then(|v| v.file_name()).map(|n| n.to_string_lossy().into_owned());
+        painter.text(rect.center() - vec2(0.0, 40.0), Align2::CENTER_CENTER, if name.is_some() { "Anteprima del video" } else { "Video non disponibile" }, FontId::proportional(14.0), Color32::from_gray(210));
+        for (i, s) in ["♡", "💬", "➤", "⋯"].iter().enumerate() {
+            painter.text(pos2(rect.max.x - 24.0, rect.center().y + i as f32 * 36.0), Align2::CENTER_CENTER, *s, FontId::proportional(20.0), Color32::WHITE);
+        }
+        let title = match self.preview {
+            Platform::YouTube => self.draft.youtube.title.clone(),
+            _ => self.draft.caption.clone(),
+        };
+        let galley = painter.layout(title, FontId::proportional(13.0), Color32::WHITE, rect.width() - 70.0);
+        let y = rect.max.y - 22.0 - galley.size().y;
+        painter.galley(pos2(rect.min.x + 14.0, y), galley, Color32::WHITE);
+        painter.text(pos2(rect.min.x + 14.0, rect.max.y - 12.0), Align2::LEFT_CENTER, "@il_tuo_account", FontId::proportional(12.0), Color32::from_gray(200));
+        ui.add_space(8.0);
+        ui.label(RichText::new("Le anteprime sono un'approssimazione di come apparirà il post quando pubblicato.").small().color(p.text_dim));
+    }
+}
+
+impl eframe::App for MetriCraft {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let p = pal();
+        self.poll(ui.ctx());
+        egui::Panel::top("top").exact_size(52.0).frame(Frame::new().fill(p.bar)).show(ui, |ui| self.top_bar(ui));
+        egui::Panel::right("preview").exact_size(380.0).frame(Frame::new().fill(p.panel_raised).inner_margin(Margin::same(18))).show(ui, |ui| self.preview(ui));
+        egui::CentralPanel::default().frame(Frame::new().fill(p.panel).inner_margin(Margin::symmetric(24, 16))).show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match self.view {
+                View::Compose => self.composer(ui),
+                View::Accounts => self.accounts_view(ui),
+            });
+        });
+    }
+}
+
+fn main() -> eframe::Result {
+    let mut viewport = egui::ViewportBuilder::default().with_title(APP).with_inner_size([1200.0, 780.0]).with_min_inner_size([940.0, 620.0]);
+    if let Ok(img) = image::load_from_memory(ICON_PNG) {
+        let img = img.to_rgba8();
+        let (width, height) = img.dimensions();
+        viewport = viewport.with_icon(egui::IconData { rgba: img.into_raw(), width, height });
+    }
+    eframe::run_native(APP, eframe::NativeOptions { viewport, ..Default::default() }, Box::new(|cc| Ok(Box::new(MetriCraft::new(cc)))))
+}

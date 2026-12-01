@@ -1,0 +1,42 @@
+//! Credenziali e token, salvati solo su questo PC in `%APPDATA%\MetriCraft\accounts.json`.
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Default, Clone, Serialize, Deserialize)]
+pub struct YouTubeAccount {
+    pub client_id: String,
+    pub client_secret: String,
+    pub refresh_token: String,
+}
+
+impl YouTubeAccount {
+    pub fn connected(&self) -> bool {
+        !self.refresh_token.is_empty()
+    }
+}
+
+#[derive(Default, Clone, Serialize, Deserialize)]
+pub struct Accounts {
+    #[serde(default)]
+    pub youtube: YouTubeAccount,
+}
+
+fn path() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("APPDATA")?).join("MetriCraft").join("accounts.json"))
+}
+
+impl Accounts {
+    pub fn load() -> Self {
+        let Some(p) = path() else { return Self::default() };
+        let Ok(bytes) = std::fs::read(p) else { return Self::default() };
+        let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf][..]).unwrap_or(&bytes);
+        serde_json::from_slice(bytes).unwrap_or_default()
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let p = path().ok_or("cartella dei dati non trovata")?;
+        std::fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
+        std::fs::write(p, serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+    }
+}
