@@ -175,8 +175,8 @@ impl Draft {
                 e.push((Platform::YouTube, "Il titolo dello short è obbligatorio e deve contenere meno di 100 caratteri. I caratteri < o > non sono consentiti.".into()));
             }
         }
-        if !self.when.trim().is_empty() && parse_when(&self.when).is_none() {
-            e.push((Platform::YouTube, "Data non valida: usa AAAA-MM-GG HH:MM.".into()));
+        if !self.when.trim().is_empty() && (parse_when(&self.when).is_none() || is_past(&self.when)) {
+            e.push((Platform::YouTube, "L'orario di pubblicazione scelto è già passato.".into()));
         }
         if !Platform::ALL.iter().any(|p| self.is_on(*p)) {
             e.push((Platform::YouTube, "Seleziona almeno una piattaforma.".into()));
@@ -193,6 +193,14 @@ pub fn parse_when(s: &str) -> Option<(i32, u32, u32, u32, u32)> {
     let (y, mo, da) = (d.next()?.parse().ok()?, d.next()?.parse().ok()?, d.next()?.parse().ok()?);
     let (h, mi) = (t.next()?.parse().ok()?, t.next()?.parse().ok()?);
     ((1..=12).contains(&mo) && (1..=31).contains(&da) && h < 24 && mi < 60).then_some((y, mo, da, h, mi))
+}
+
+/// True se la data programmata è già passata (o fra meno di 5 minuti).
+pub fn is_past(s: &str) -> bool {
+    use chrono::{Local, NaiveDate, TimeZone};
+    let Some((y, mo, d, h, mi)) = parse_when(s) else { return false };
+    let Some(dt) = NaiveDate::from_ymd_opt(y, mo, d).and_then(|n| n.and_hms_opt(h, mi, 0)).and_then(|n| Local.from_local_datetime(&n).single()) else { return true };
+    dt <= Local::now() + chrono::Duration::minutes(5)
 }
 
 #[cfg(test)]
@@ -215,6 +223,12 @@ mod tests {
         assert_eq!(parse_when("2026-12-01 23:49"), Some((2026, 12, 1, 23, 49)));
         assert!(parse_when("domani").is_none());
         assert!(parse_when("2026-13-01 10:00").is_none());
+    }
+
+    #[test]
+    fn past_dates_are_rejected() {
+        assert!(is_past("2020-01-01 10:00"));
+        assert!(!is_past("2999-01-01 10:00"));
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 mod model;
 mod store;
+mod thumb;
 mod youtube;
 
 use craft_theme::{ACCENT_METRICRAFT as ACCENT, Palette};
@@ -77,6 +78,10 @@ struct MetriCraft {
     jobs: Vec<(Platform, JobState)>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
+    /// Miniatura del video scelto e percorso a cui si riferisce.
+    thumb: Option<TextureHandle>,
+    thumb_path: Option<std::path::PathBuf>,
+    thumb_rx: Option<Receiver<(std::path::PathBuf, Result<thumb::Thumb, String>)>>,
 }
 
 impl MetriCraft {
@@ -90,7 +95,13 @@ impl MetriCraft {
             cc.egui_ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()), Default::default())
         });
         let (tx, rx) = channel();
-        Self { draft: Draft::default(), logo, preview: Platform::YouTube, open: Some(Platform::YouTube), message: None, accounts: Accounts::load(), view: View::Compose, connect_rx: None, account_msg: None, jobs: Vec::new(), tx, rx }
+        let mut draft = Draft::default();
+        // Un video passato da riga di comando (o trascinato sull'icona) è già scelto.
+        if let Some(v) = std::env::args_os().nth(1).map(std::path::PathBuf::from).filter(|p| p.is_file()) {
+            draft.youtube.title = v.file_stem().map(|n| n.to_string_lossy().chars().take(100).collect()).unwrap_or_default();
+            draft.video = Some(v);
+        }
+        Self { draft, logo, preview: Platform::YouTube, open: Some(Platform::YouTube), message: None, accounts: Accounts::load(), view: View::Compose, connect_rx: None, account_msg: None, jobs: Vec::new(), tx, rx, thumb: None, thumb_path: None, thumb_rx: None }
     }
 
     fn top_bar(&mut self, ui: &mut Ui) {
@@ -144,6 +155,32 @@ impl MetriCraft {
                 Err(e) => self.account_msg = Some((false, e)),
             }
         }
+        if self.draft.video != self.thumb_path {
+            self.thumb_path = self.draft.video.clone();
+            self.thumb = None;
+            self.thumb_rx = None;
+            if let Some(v) = self.thumb_path.clone() {
+                let (tx, rx) = channel();
+                self.thumb_rx = Some(rx);
+                std::thread::spawn(move || {
+                    let r = thumb::load(&v, 720);
+                    let _ = tx.send((v, r));
+                });
+            }
+        }
+        if let Some(rx) = &self.thumb_rx
+            && let Ok((v, r)) = rx.try_recv()
+        {
+            self.thumb_rx = None;
+            if Some(&v) == self.thumb_path.as_ref()
+                && let Ok((w, h, px)) = r
+            {
+                self.thumb = Some(ctx.load_texture("thumb", egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &px), Default::default()));
+            }
+        }
+        if self.thumb_rx.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(150));
+        }
         while let Ok(m) = self.rx.try_recv() {
             let (pf, st) = match m {
                 Msg::Progress(pf, f) => (pf, JobState::Progress(f)),
@@ -156,6 +193,61 @@ impl MetriCraft {
         }
         if self.connect_rx.is_some() || self.jobs.iter().any(|j| matches!(j.1, JobState::Waiting | JobState::Progress(_))) {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
+    }
+
+    /// Menu «giorno» (in italiano) e «orario» (ogni 15 minuti); scrive il risultato in `draft.when`.
+    fn schedule_picker(&mut self, ui: &mut Ui) {
+        use chrono::{Datelike, Duration, Local, NaiveDate, Timelike};
+        const GIORNI: [&str; 7] = ["lun", "mar", "mer", "gio", "ven", "sab", "dom"];
+        const MESI: [&str; 12] = ["gen", "feb", "mar", "apr", "mag", "giu", "lug", "ago", "set", "ott", "nov", "dic"];
+        let now = Local::now();
+        let today = now.date_naive();
+        let label = |d: NaiveDate| {
+            let base = format!("{} {}", d.day(), MESI[d.month0() as usize]);
+            if d == today {
+                format!("Oggi · {base}")
+            } else if d == today + Duration::days(1) {
+                format!("Domani · {base}")
+            } else {
+                format!("{} {base}", GIORNI[d.weekday().num_days_from_monday() as usize])
+            }
+        };
+        // Primo orario ancora nel futuro per oggi (con un margine di 5 minuti).
+        let first_valid = ((now.hour() * 60 + now.minute() + 5) / 15 + 1) as usize;
+        let cur = model::parse_when(&self.draft.when);
+        let before_day = cur.and_then(|(y, m, d, _, _)| NaiveDate::from_ymd_opt(y, m, d));
+        let mut day = before_day;
+        let mut slot = cur.map(|(_, _, _, h, mi)| (h * 4 + mi / 15) as usize).unwrap_or(0);
+        ui.label("Quando");
+        egui::ComboBox::from_id_salt("when_day").width(150.0).selected_text(day.map(label).unwrap_or_else(|| "Subito".into())).show_ui(ui, |ui| {
+            ui.selectable_value(&mut day, None, "Subito");
+            for i in 0..120 {
+                let d = today + Duration::days(i);
+                if i == 0 && first_valid >= 96 {
+                    continue; // oggi non restano orari liberi
+                }
+                ui.selectable_value(&mut day, Some(d), label(d));
+            }
+        });
+        if let Some(d) = day {
+            if before_day.is_none() {
+                slot = if d == today { first_valid } else { 48 }; // 12:00 per i giorni futuri
+            }
+            if d == today && slot < first_valid {
+                slot = first_valid;
+            }
+            egui::ComboBox::from_id_salt("when_time").width(70.0).selected_text(format!("{:02}:{:02}", slot / 4, slot % 4 * 15)).show_ui(ui, |ui| {
+                for s in 0..96usize {
+                    if d == today && s < first_valid {
+                        continue;
+                    }
+                    ui.selectable_value(&mut slot, s, format!("{:02}:{:02}", s / 4, s % 4 * 15));
+                }
+            });
+            self.draft.when = format!("{:04}-{:02}-{:02} {:02}:{:02}", d.year(), d.month(), d.day(), slot / 4, slot % 4 * 15);
+        } else {
+            self.draft.when.clear();
         }
     }
 
@@ -192,6 +284,13 @@ impl MetriCraft {
         let p = pal();
         ui.heading("Account");
         ui.label(RichText::new("Le credenziali restano solo su questo PC (%APPDATA%\\MetriCraft).").color(p.text_dim));
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.label("Nome mostrato nell'anteprima");
+            if ui.add(egui::TextEdit::singleline(&mut self.accounts.handle).hint_text("@il_tuo_account").desired_width(220.0)).changed() {
+                let _ = self.accounts.save();
+            }
+        });
         ui.add_space(12.0);
         Frame::new().fill(p.panel_raised).stroke(Stroke::new(1.0, p.border)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(14)).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -412,8 +511,7 @@ impl MetriCraft {
 
         // Pubblicazione
         ui.horizontal(|ui| {
-            ui.label("Quando");
-            ui.add(egui::TextEdit::singleline(&mut self.draft.when).hint_text("subito, oppure 2026-12-01 23:49").desired_width(200.0));
+            self.schedule_picker(ui);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let ok = self.draft.errors().is_empty();
                 let label = if self.draft.when.trim().is_empty() { "Pubblica ora" } else { "Programma" };
@@ -422,6 +520,9 @@ impl MetriCraft {
                 }
             });
         });
+        if !self.draft.when.is_empty() && self.draft.is_on(Platform::YouTube) {
+            ui.label(RichText::new("Programmato: su YouTube il video resta privato fino all'ora scelta, poi diventa pubblico.").small().color(p.text_dim));
+        }
         for (pf, st) in &self.jobs {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -456,24 +557,96 @@ impl MetriCraft {
             }
         });
         ui.add_space(8.0);
-        let h = (ui.available_height() - 50.0).clamp(300.0, 620.0);
+        let h = (ui.available_height() - 60.0).clamp(300.0, 640.0);
         let size = vec2(h * 9.0 / 16.0, h);
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+        let round = CornerRadius::same(14);
         let painter = ui.painter();
-        painter.rect(rect, CornerRadius::same(14), Color32::from_rgb(0x1b, 0x1d, 0x22), Stroke::new(1.0, p.border), StrokeKind::Inside);
-        let name = self.draft.video.as_ref().and_then(|v| v.file_name()).map(|n| n.to_string_lossy().into_owned());
-        painter.text(rect.center() - vec2(0.0, 40.0), Align2::CENTER_CENTER, if name.is_some() { "Anteprima del video" } else { "Video non disponibile" }, FontId::proportional(14.0), Color32::from_gray(210));
-        for (i, s) in ["♡", "💬", "➤", "⋯"].iter().enumerate() {
-            painter.text(pos2(rect.max.x - 24.0, rect.center().y + i as f32 * 36.0), Align2::CENTER_CENTER, *s, FontId::proportional(20.0), Color32::WHITE);
+        painter.rect(rect, round, Color32::from_rgb(0x1b, 0x1d, 0x22), Stroke::new(1.0, p.border), StrokeKind::Inside);
+        match &self.thumb {
+            Some(tex) => {
+                // «Cover»: riempie il telefono tagliando i lati del fotogramma.
+                let (ta, ia) = (rect.width() / rect.height(), tex.size()[0] as f32 / tex.size()[1] as f32);
+                let uv = if ia > ta {
+                    let f = ta / ia;
+                    Rect::from_min_max(pos2((1.0 - f) / 2.0, 0.0), pos2((1.0 + f) / 2.0, 1.0))
+                } else {
+                    let f = ia / ta;
+                    Rect::from_min_max(pos2(0.0, (1.0 - f) / 2.0), pos2(1.0, (1.0 + f) / 2.0))
+                };
+                egui::Image::new((tex.id(), rect.size())).uv(uv).corner_radius(round).paint_at(ui, rect);
+            }
+            None => {
+                let msg = if self.draft.video.is_none() { "Scegli un video" } else if self.thumb_rx.is_some() { "Carico l'anteprima…" } else { "Anteprima non disponibile" };
+                ui.painter().text(rect.center(), Align2::CENTER_CENTER, msg, FontId::proportional(14.0), Color32::from_gray(200));
+            }
         }
-        let title = match self.preview {
+        let painter = ui.painter();
+        // Sfumatura scura in basso per leggere il testo.
+        let g = Rect::from_min_max(pos2(rect.min.x + 1.0, rect.max.y - 190.0), pos2(rect.max.x - 1.0, rect.max.y - 1.0));
+        let mut mesh = egui::Mesh::default();
+        let (top, bot) = (Color32::TRANSPARENT, Color32::from_black_alpha(200));
+        mesh.colored_vertex(g.left_top(), top);
+        mesh.colored_vertex(g.right_top(), top);
+        mesh.colored_vertex(g.right_bottom(), bot);
+        mesh.colored_vertex(g.left_bottom(), bot);
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+        painter.add(mesh);
+
+        let white = Color32::WHITE;
+        let handle = if self.accounts.handle.trim().is_empty() { "@il_tuo_account".to_string() } else { self.accounts.handle.trim().to_string() };
+        // Colonna dei pulsanti a destra.
+        let icons: &[&str] = match self.preview {
+            Platform::YouTube => &["👍", "👎", "💬", "↪"],
+            _ => &["♡", "💬", "➤", "⋯"],
+        };
+        for (i, ic) in icons.iter().enumerate() {
+            let c = pos2(rect.max.x - 26.0, rect.max.y - 190.0 + i as f32 * 38.0);
+            painter.text(c, Align2::CENTER_CENTER, *ic, FontId::proportional(21.0), white);
+            if self.preview != Platform::YouTube && i < 3 {
+                painter.text(c + vec2(0.0, 17.0), Align2::CENTER_CENTER, "0", FontId::proportional(10.0), white);
+            }
+        }
+        // Testo in basso: account e didascalia (due righe al massimo).
+        let text_w = rect.width() - 76.0;
+        let caption = match self.preview {
             Platform::YouTube => self.draft.youtube.title.clone(),
             _ => self.draft.caption.clone(),
         };
-        let galley = painter.layout(title, FontId::proportional(13.0), Color32::WHITE, rect.width() - 70.0);
-        let y = rect.max.y - 22.0 - galley.size().y;
-        painter.galley(pos2(rect.min.x + 14.0, y), galley, Color32::WHITE);
-        painter.text(pos2(rect.min.x + 14.0, rect.max.y - 12.0), Align2::LEFT_CENTER, "@il_tuo_account", FontId::proportional(12.0), Color32::from_gray(200));
+        let mut job = egui::text::LayoutJob::simple(caption, FontId::proportional(12.5), white, text_w);
+        job.wrap.max_rows = 2;
+        job.wrap.break_anywhere = true;
+        let galley = painter.layout_job(job);
+        let mut y = rect.max.y - 16.0;
+        let sub = match self.preview {
+            Platform::Instagram => format!("♪ {}", if self.draft.instagram.audio_name.trim().is_empty() { "Audio originale".to_string() } else { self.draft.instagram.audio_name.trim().to_string() }),
+            Platform::TikTok => format!("♪ Suono originale - {}", handle.trim_start_matches('@')),
+            Platform::YouTube => String::new(),
+        };
+        if !sub.is_empty() {
+            painter.text(pos2(rect.min.x + 14.0, y), Align2::LEFT_BOTTOM, sub, FontId::proportional(11.0), Color32::from_gray(225));
+            y -= 20.0;
+        }
+        y -= galley.size().y;
+        painter.galley(pos2(rect.min.x + 14.0, y), galley, white);
+        y -= 8.0;
+        // Riga dell'account, con il pulsante «Segui» / «Iscriviti».
+        let cy = y - 14.0;
+        painter.circle_filled(pos2(rect.min.x + 26.0, cy), 12.0, ACCENT);
+        let name = painter.text(pos2(rect.min.x + 44.0, cy), Align2::LEFT_CENTER, &handle, FontId::proportional(12.5), white);
+        let btn = if self.preview == Platform::YouTube { "Iscriviti" } else { "Segui" };
+        let bx = name.max.x + 10.0;
+        let br = Rect::from_min_size(pos2(bx, cy - 11.0), vec2(if self.preview == Platform::YouTube { 62.0 } else { 46.0 }, 22.0));
+        if br.max.x < rect.max.x - 48.0 {
+            if self.preview == Platform::YouTube {
+                painter.rect_filled(br, CornerRadius::same(11), white);
+                painter.text(br.center(), Align2::CENTER_CENTER, btn, FontId::proportional(11.0), Color32::BLACK);
+            } else {
+                painter.rect_stroke(br, CornerRadius::same(5), Stroke::new(1.0, white), StrokeKind::Inside);
+                painter.text(br.center(), Align2::CENTER_CENTER, btn, FontId::proportional(11.0), white);
+            }
+        }
         ui.add_space(8.0);
         ui.label(RichText::new("Le anteprime sono un'approssimazione di come apparirà il post quando pubblicato.").small().color(p.text_dim));
     }

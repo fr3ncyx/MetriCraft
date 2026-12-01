@@ -18,6 +18,9 @@ impl YouTubeAccount {
 
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct Accounts {
+    /// Nome mostrato nelle anteprime (es. @fmhmotorsport).
+    #[serde(default)]
+    pub handle: String,
     #[serde(default)]
     pub youtube: YouTubeAccount,
 }
