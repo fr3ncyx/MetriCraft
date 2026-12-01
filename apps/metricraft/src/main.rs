@@ -213,7 +213,7 @@ impl MetriCraft {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 let label = if busy { "In attesa del browser…" } else if self.accounts.youtube.connected() { "Ricollega" } else { "Collega YouTube" };
-                if ui.add_enabled(!busy, egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(ACCENT).min_size(vec2(150.0, 30.0))).clicked() {
+                if ui.add_enabled(!busy, egui::Button::new(RichText::new(label).color(Color32::from_rgb(0x1a, 0x1c, 0x10))).fill(ACCENT).min_size(vec2(150.0, 30.0))).clicked() {
                     let (id, sec) = (self.accounts.youtube.client_id.clone(), self.accounts.youtube.client_secret.clone());
                     let (tx, rx) = channel();
                     self.connect_rx = Some(rx);
@@ -417,7 +417,7 @@ impl MetriCraft {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let ok = self.draft.errors().is_empty();
                 let label = if self.draft.when.trim().is_empty() { "Pubblica ora" } else { "Programma" };
-                if ui.add_enabled(ok, egui::Button::new(RichText::new(label).strong().color(Color32::WHITE)).fill(ACCENT).min_size(vec2(130.0, 32.0))).clicked() {
+                if ui.add_enabled(ok, egui::Button::new(RichText::new(label).strong().color(Color32::from_rgb(0x1a, 0x1c, 0x10))).fill(ACCENT).min_size(vec2(130.0, 32.0))).clicked() {
                     self.publish();
                 }
             });

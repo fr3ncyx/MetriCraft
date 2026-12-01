@@ -16,8 +16,8 @@ pub const ACCENT_PUBLICRAFT: Color32 = Color32::from_rgb(0xe3, 0x45, 0x30);
 pub const ACCENT_CONVCRAFT: Color32 = Color32::from_rgb(0x2f, 0x7e, 0xf2);
 /// Accento di DownloadCraft (rosso del logo).
 pub const ACCENT_DOWNLOADCRAFT: Color32 = Color32::from_rgb(0xd0, 0x1c, 0x3c);
-/// Accento di MetriCraft (viola del logo).
-pub const ACCENT_METRICRAFT: Color32 = Color32::from_rgb(0x7c, 0x5c, 0xf0);
+/// Accento di MetriCraft (verde lime del logo).
+pub const ACCENT_METRICRAFT: Color32 = Color32::from_rgb(0xa6, 0xc4, 0x1a);
 /// Accento di FrancyLauncher.
 pub const ACCENT_LAUNCHER: Color32 = Color32::from_rgb(0xdc, 0xb4, 0x2a);
 
