@@ -17,7 +17,23 @@ impl YouTubeAccount {
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
+pub struct InstagramAccount {
+    pub token: String,
+    /// ID dell'account Instagram professionale (rilevato o inserito a mano).
+    pub user_id: String,
+    pub username: String,
+}
+
+impl InstagramAccount {
+    pub fn connected(&self) -> bool {
+        !self.token.is_empty() && !self.user_id.is_empty()
+    }
+}
+
+#[derive(Default, Clone, Serialize, Deserialize)]
 pub struct Accounts {
+    #[serde(default)]
+    pub instagram: InstagramAccount,
     /// Nome mostrato nelle anteprime (es. @fmhmotorsport).
     #[serde(default)]
     pub handle: String,

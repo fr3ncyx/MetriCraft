@@ -195,6 +195,13 @@ pub fn parse_when(s: &str) -> Option<(i32, u32, u32, u32, u32)> {
     ((1..=12).contains(&mo) && (1..=31).contains(&da) && h < 24 && mi < 60).then_some((y, mo, da, h, mi))
 }
 
+/// Data e ora programmate, in ora locale.
+pub fn when_local(s: &str) -> Option<chrono::DateTime<chrono::Local>> {
+    use chrono::{Local, NaiveDate, TimeZone};
+    let (y, mo, d, h, mi) = parse_when(s)?;
+    Local.from_local_datetime(&NaiveDate::from_ymd_opt(y, mo, d)?.and_hms_opt(h, mi, 0)?).single()
+}
+
 /// True se la data programmata è già passata (o fra meno di 5 minuti).
 pub fn is_past(s: &str) -> bool {
     use chrono::{Local, NaiveDate, TimeZone};

@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod instagram;
 mod model;
 mod store;
 mod thumb;
@@ -74,6 +75,9 @@ struct MetriCraft {
     accounts: Accounts,
     view: View,
     connect_rx: Option<Receiver<Result<String, String>>>,
+    ig_rx: Option<Receiver<Result<store::InstagramAccount, String>>>,
+    ig_manual_id: String,
+    ig_msg: Option<(bool, String)>,
     account_msg: Option<(bool, String)>,
     jobs: Vec<(Platform, JobState)>,
     tx: Sender<Msg>,
@@ -101,7 +105,7 @@ impl MetriCraft {
             draft.youtube.title = v.file_stem().map(|n| n.to_string_lossy().chars().take(100).collect()).unwrap_or_default();
             draft.video = Some(v);
         }
-        Self { draft, logo, preview: Platform::YouTube, open: Some(Platform::YouTube), message: None, accounts: Accounts::load(), view: View::Compose, connect_rx: None, account_msg: None, jobs: Vec::new(), tx, rx, thumb: None, thumb_path: None, thumb_rx: None }
+        Self { draft, logo, preview: Platform::YouTube, open: Some(Platform::YouTube), message: None, accounts: Accounts::load(), view: View::Compose, connect_rx: None, ig_rx: None, ig_manual_id: String::new(), ig_msg: None, account_msg: None, jobs: Vec::new(), tx, rx, thumb: None, thumb_path: None, thumb_rx: None }
     }
 
     fn top_bar(&mut self, ui: &mut Ui) {
@@ -154,6 +158,25 @@ impl MetriCraft {
                 }
                 Err(e) => self.account_msg = Some((false, e)),
             }
+        }
+        if let Some(rx) = &self.ig_rx
+            && let Ok(r) = rx.try_recv()
+        {
+            self.ig_rx = None;
+            self.ig_msg = Some(match r {
+                Ok(acc) => {
+                    let name = acc.username.clone();
+                    self.accounts.instagram = acc;
+                    match self.accounts.save() {
+                        Ok(()) => (true, format!("Instagram collegato{}.", if name.is_empty() { String::new() } else { format!(" (@{name})") })),
+                        Err(e) => (false, format!("Collegato, ma non riesco a salvare: {e}")),
+                    }
+                }
+                Err(e) => (false, e),
+            });
+        }
+        if self.ig_rx.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
         if self.draft.video != self.thumb_path {
             self.thumb_path = self.draft.video.clone();
@@ -275,9 +298,78 @@ impl MetriCraft {
                     });
                 }
                 Platform::YouTube => *st = JobState::Failed("YouTube non è collegato: apri la scheda Account.".into()),
+                Platform::Instagram if self.accounts.instagram.connected() => {
+                    let (acc, draft, tx, video) = (self.accounts.instagram.clone(), self.draft.clone(), self.tx.clone(), video.clone());
+                    std::thread::spawn(move || {
+                        // Instagram non ha una programmazione propria: l'app aspetta l'ora scelta (deve restare aperta).
+                        if let Some(at) = model::when_local(&draft.when) {
+                            while chrono::Local::now() < at {
+                                std::thread::sleep(std::time::Duration::from_secs(1));
+                            }
+                        }
+                        let tx2 = tx.clone();
+                        let mut last = -1.0f32;
+                        let r = instagram::publish(&acc, &draft, &video, Box::new(move |d, t| {
+                            let f = if t == 0 { 0.0 } else { d as f32 / t as f32 };
+                            if f - last >= 0.01 || f >= 1.0 {
+                                last = f;
+                                let _ = tx2.send(Msg::Progress(Platform::Instagram, f));
+                            }
+                        }));
+                        let _ = tx.send(match r {
+                            Ok(u) => Msg::Done(Platform::Instagram, u),
+                            Err(e) => Msg::Failed(Platform::Instagram, e),
+                        });
+                    });
+                }
+                Platform::Instagram => *st = JobState::Failed("Instagram non è collegato: apri la scheda Account.".into()),
                 other => *st = JobState::Failed(format!("{} non è ancora collegabile in questa versione.", other.name())),
             }
         }
+    }
+
+    fn instagram_card(&mut self, ui: &mut Ui) {
+        let p = pal();
+        Frame::new().fill(p.panel_raised).stroke(Stroke::new(1.0, p.border)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(14)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Instagram").strong().size(16.0));
+                let a = &self.accounts.instagram;
+                let (txt, col) = if a.connected() { (format!("Collegato{}", if a.username.is_empty() { String::new() } else { format!(" · @{}", a.username) }), Color32::from_rgb(0x2e, 0xa0, 0x5a)) } else { ("Non collegato".to_string(), p.text_dim) };
+                ui.label(RichText::new(txt).color(col));
+            });
+            ui.add_space(6.0);
+            let busy = self.ig_rx.is_some();
+            egui::Grid::new("ig_acc").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
+                ui.label("Token di accesso");
+                ui.add(egui::TextEdit::singleline(&mut self.accounts.instagram.token).password(true).desired_width(420.0).hint_text("incolla qui il token generato su Meta"));
+                ui.end_row();
+                ui.label("ID account (facoltativo)");
+                ui.add(egui::TextEdit::singleline(&mut self.ig_manual_id).desired_width(420.0).hint_text("solo se il collegamento non lo trova da solo"));
+                ui.end_row();
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let label = if busy { "Controllo…" } else { "Verifica e collega" };
+                if ui.add_enabled(!busy, egui::Button::new(RichText::new(label).color(Color32::from_rgb(0x1a, 0x1c, 0x10))).fill(ACCENT).min_size(vec2(150.0, 30.0))).clicked() {
+                    let (tok, id) = (self.accounts.instagram.token.clone(), self.ig_manual_id.clone());
+                    let (tx, rx) = channel();
+                    self.ig_rx = Some(rx);
+                    self.ig_msg = None;
+                    std::thread::spawn(move || {
+                        let _ = tx.send(instagram::verify(&tok, &id));
+                    });
+                }
+                if self.accounts.instagram.connected() && ui.button("Scollega").clicked() {
+                    self.accounts.instagram = store::InstagramAccount::default();
+                    let _ = self.accounts.save();
+                    self.ig_msg = Some((true, "Instagram scollegato.".into()));
+                }
+            });
+            if let Some((ok, m)) = &self.ig_msg {
+                ui.label(RichText::new(m).color(if *ok { Color32::from_rgb(0x2e, 0xa0, 0x5a) } else { Color32::from_rgb(0xe8, 0x6a, 0x6a) }));
+            }
+        });
     }
 
     fn accounts_view(&mut self, ui: &mut Ui) {
@@ -336,7 +428,9 @@ impl MetriCraft {
             }
         });
         ui.add_space(8.0);
-        for (name, note) in [("TikTok", "In arrivo: serve prima l'app su TikTok for Developers."), ("Instagram", "In arrivo: serve prima l'app su Meta for Developers.")] {
+        self.instagram_card(ui);
+        ui.add_space(8.0);
+        for (name, note) in [("TikTok", "In arrivo: serve prima l'app su TikTok for Developers.")] {
             Frame::new().fill(p.panel_raised).stroke(Stroke::new(1.0, p.border)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(14)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
