@@ -59,6 +59,51 @@ fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+/// Campo di una credenziale: occhio per mostrarla o nasconderla, ✕ per svuotarla in un clic.
+/// Nascosta di default; ricorda la scelta finché l'app è aperta.
+fn credential(ui: &mut Ui, id: &str, text: &mut String, hint: &str, secret: bool, width: f32) -> egui::Response {
+    let p = pal();
+    let key = egui::Id::unique(("show-credential", id));
+    let mut show = !secret || ui.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
+    let mut resp = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let r = ui.add(egui::TextEdit::singleline(text).password(secret && !show).desired_width(width - 64.0).hint_text(hint));
+        if secret {
+            let (rect, b) = ui.allocate_exact_size(vec2(28.0, 24.0), Sense::click());
+            let b = b.on_hover_text(if show { "Nascondi" } else { "Mostra" });
+            if b.hovered() {
+                ui.painter().rect_filled(rect, CornerRadius::same(4), p.panel_raised);
+            }
+            let c = rect.center();
+            let stroke = Stroke::new(1.6, p.text);
+            ui.painter().add(egui::Shape::ellipse_stroke(c, vec2(9.0, 5.5), stroke));
+            ui.painter().circle_filled(c, 2.6, p.text);
+            if !show {
+                ui.painter().line_segment([c + vec2(-8.0, 8.0), c + vec2(8.0, -8.0)], Stroke::new(2.0, Color32::from_rgb(0xe8, 0x6a, 0x6a)));
+            }
+            if b.clicked() {
+                show = !show;
+                ui.data_mut(|d| d.insert_temp(key, show));
+            }
+        }
+        let (rect, b) = ui.allocate_exact_size(vec2(26.0, 24.0), Sense::click());
+        let b = b.on_hover_text("Svuota il campo");
+        if b.hovered() {
+            ui.painter().rect_filled(rect, CornerRadius::same(4), p.panel_raised);
+        }
+        ui.painter().text(rect.center(), Align2::CENTER_CENTER, "✕", FontId::proportional(13.0), if text.is_empty() { p.text_dim } else { p.text });
+        if b.clicked() && !text.is_empty() {
+            text.clear();
+            ui.memory_mut(|m| m.request_focus(r.id));
+            resp = Some(r.clone());
+            ui.ctx().request_repaint();
+        }
+        resp.get_or_insert(r);
+    });
+    resp.unwrap()
+}
+
 fn pal() -> Palette {
     craft_theme::palette(ACCENT)
 }
@@ -113,7 +158,7 @@ impl MetriCraft {
             draft.youtube.title = v.file_stem().map(|n| n.to_string_lossy().chars().take(100).collect()).unwrap_or_default();
             draft.video = Some(v);
         }
-        Self { draft, logo, preview: Platform::YouTube, open: Some(Platform::YouTube), message: None, accounts: Accounts::load(), view: View::Compose, connect_rx: None, ig_rx: None, ig_manual_id: String::new(), ig_msg: None, account_msg: None, tt_connect_rx: None, tt_msg: None, tt_creator: None, tt_creator_rx: None, tt_creator_err: None, jobs: Vec::new(), tx, rx, thumb: None, thumb_path: None, thumb_rx: None }
+        Self { draft, logo, preview: Platform::YouTube, open: Some(Platform::YouTube), message: None, accounts: Accounts::load(), view: if std::env::var("METRICRAFT_VIEW").is_ok_and(|v| v == "accounts") { View::Accounts } else { View::Compose }, connect_rx: None, ig_rx: None, ig_manual_id: String::new(), ig_msg: None, account_msg: None, tt_connect_rx: None, tt_msg: None, tt_creator: None, tt_creator_rx: None, tt_creator_err: None, jobs: Vec::new(), tx, rx, thumb: None, thumb_path: None, thumb_rx: None }
     }
 
     fn top_bar(&mut self, ui: &mut Ui) {
@@ -412,10 +457,10 @@ impl MetriCraft {
             let busy = self.ig_rx.is_some();
             egui::Grid::new("ig_acc").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
                 ui.label("Token di accesso");
-                ui.add(egui::TextEdit::singleline(&mut self.accounts.instagram.token).password(true).desired_width(420.0).hint_text("incolla qui il token generato su Meta"));
+                credential(ui, "ig_token", &mut self.accounts.instagram.token, "incolla qui il token generato su Meta", true, 420.0);
                 ui.end_row();
                 ui.label("ID account (facoltativo)");
-                ui.add(egui::TextEdit::singleline(&mut self.ig_manual_id).desired_width(420.0).hint_text("solo se il collegamento non lo trova da solo"));
+                credential(ui, "ig_id", &mut self.ig_manual_id, "solo se il collegamento non lo trova da solo", false, 420.0);
                 ui.end_row();
             });
             ui.add_space(8.0);
@@ -465,10 +510,10 @@ impl MetriCraft {
             let busy = self.connect_rx.is_some();
             egui::Grid::new("yt_acc").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
                 ui.label("ID client");
-                ui.add(egui::TextEdit::singleline(&mut self.accounts.youtube.client_id).desired_width(420.0).hint_text("xxxx.apps.googleusercontent.com"));
+                credential(ui, "yt_id", &mut self.accounts.youtube.client_id, "xxxx.apps.googleusercontent.com", true, 420.0);
                 ui.end_row();
                 ui.label("Segreto client");
-                ui.add(egui::TextEdit::singleline(&mut self.accounts.youtube.client_secret).password(true).desired_width(420.0));
+                credential(ui, "yt_secret", &mut self.accounts.youtube.client_secret, "", true, 420.0);
                 ui.end_row();
             });
             ui.add_space(8.0);
@@ -517,10 +562,10 @@ impl MetriCraft {
             let busy = self.tt_connect_rx.is_some();
             egui::Grid::new("tt_acc").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
                 ui.label("Chiave client");
-                ui.add(egui::TextEdit::singleline(&mut self.accounts.tiktok.client_key).desired_width(420.0).hint_text("la «Client key» del portale TikTok for Developers"));
+                credential(ui, "tt_key", &mut self.accounts.tiktok.client_key, "la «Client key» del portale TikTok for Developers", true, 420.0);
                 ui.end_row();
                 ui.label("Segreto client");
-                ui.add(egui::TextEdit::singleline(&mut self.accounts.tiktok.client_secret).password(true).desired_width(420.0));
+                credential(ui, "tt_secret", &mut self.accounts.tiktok.client_secret, "", true, 420.0);
                 ui.end_row();
                 ui.label("Redirect URI");
                 ui.add(egui::TextEdit::singleline(&mut tiktok::REDIRECT.to_string()).desired_width(420.0));
@@ -956,4 +1001,44 @@ fn main() -> eframe::Result {
         viewport = viewport.with_icon(egui::IconData { rgba: img.into_raw(), width, height });
     }
     eframe::run_native(APP, eframe::NativeOptions { viewport, ..Default::default() }, Box::new(|cc| Ok(Box::new(MetriCraft::new(cc)))))
+}
+
+#[cfg(test)]
+mod edit_tests {
+    use egui::{Event, Key, Modifiers};
+
+    /// Come arriva da Windows: Ctrl premuto vale anche come «command».
+    const CTRL: Modifiers = Modifiers { ctrl: true, command: true, alt: false, shift: false, mac_cmd: false };
+
+    /// Esegue un fotogramma con i tasti dati su un campo di testo (anche a pallini).
+    fn type_keys(password: bool, start: &str, keys: &[(Key, Modifiers)]) -> String {
+        let ctx = egui::Context::default();
+        let mut text = start.to_string();
+        let id = egui::Id::unique("t");
+        let frame = |ctx: &egui::Context, text: &mut String, events: Vec<Event>| {
+            let raw = egui::RawInput { events, ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| {
+                let r = ui.add(egui::TextEdit::singleline(text).password(password).id(id));
+                if !r.has_focus() {
+                    r.request_focus();
+                }
+            });
+            out.textures_delta.clear();
+        };
+        frame(&ctx, &mut text, vec![]);
+        frame(&ctx, &mut text, vec![]);
+        for (k, m) in keys {
+            frame(&ctx, &mut text, vec![Event::Key { key: *k, physical_key: Some(*k), pressed: true, repeat: false, modifiers: *m }]);
+        }
+        text
+    }
+
+    #[test]
+    fn select_all_and_word_delete_work() {
+        for pw in [false, true] {
+            assert_eq!(type_keys(pw, "abc def", &[(Key::A, CTRL), (Key::Backspace, Modifiers::NONE)]), "", "ctrl+A poi Canc (password={pw})");
+            assert_eq!(type_keys(pw, "abc def", &[(Key::End, Modifiers::NONE), (Key::Backspace, CTRL)]), "abc ", "ctrl+Backspace (password={pw})");
+            assert_eq!(type_keys(pw, "abc def", &[(Key::Home, Modifiers::NONE), (Key::Delete, CTRL)]), " def", "ctrl+Canc (password={pw})");
+        }
+    }
 }
