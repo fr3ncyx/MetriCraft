@@ -131,7 +131,7 @@ pub fn connect(client_key: &str, client_secret: &str) -> Result<TikTokAccount, S
     let verifier = URL_SAFE_NO_PAD.encode(random_bytes(48));
     let state = URL_SAFE_NO_PAD.encode(random_bytes(16));
     let url = format!(
-        "https://www.tiktok.com/v2/auth/authorize/?client_key={}&scope={}&response_type=code&redirect_uri={}&state={state}&code_challenge={}&code_challenge_method=S256",
+        "https://www.tiktok.com/v2/auth/authorize/?client_key={}&scope={}&response_type=code&redirect_uri={}&state={state}&code_challenge={}&code_challenge_method=S256&disable_auto_auth=1",
         pct(client_key.trim()),
         pct(SCOPE),
         pct(REDIRECT),
