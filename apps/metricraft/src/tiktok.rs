@@ -79,8 +79,37 @@ fn data(v: serde_json::Value) -> Result<serde_json::Value, String> {
     if code == "ok" { Ok(v["data"].clone()) } else { Err(explain(code, v["error"]["message"].as_str().unwrap_or(""))) }
 }
 
+/// Riprova (fino a 4 volte) quando TikTok non risponde in tempo (502/503/504, 429) o la rete cade.
+fn retrying<T>(what: &str, mut f: impl FnMut() -> Result<T, ureq::Error>) -> Result<T, String> {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        match f() {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                let temporary = matches!(&e, ureq::Error::Status(502 | 503 | 504 | 429, _) | ureq::Error::Transport(_));
+                if temporary && attempt < 4 {
+                    std::thread::sleep(Duration::from_secs(2 * attempt));
+                    continue;
+                }
+                let msg = api_error(e);
+                return Err(if temporary { format!("{msg} durante «{what}» (i server di TikTok non rispondono: riprova fra qualche minuto)") } else { format!("{msg} durante «{what}»") });
+            }
+        }
+    }
+}
+
+fn step_name(path: &str) -> &'static str {
+    match path {
+        p if p.contains("creator_info") => "lettura del profilo",
+        p if p.contains("init") => "avvio della pubblicazione",
+        p if p.contains("status") => "controllo dello stato",
+        _ => "richiesta a TikTok",
+    }
+}
+
 fn call(ag: &ureq::Agent, token: &str, path: &str, body: serde_json::Value) -> Result<serde_json::Value, String> {
-    let v = ag.post(&format!("{API}{path}")).set("Authorization", &format!("Bearer {token}")).send_json(body).map_err(api_error)?.into_json().map_err(|e| e.to_string())?;
+    let v = retrying(step_name(path), || ag.post(&format!("{API}{path}")).set("Authorization", &format!("Bearer {token}")).send_json(body.clone()))?.into_json().map_err(|e| e.to_string())?;
     data(v)
 }
 
@@ -281,7 +310,8 @@ pub fn publish(acc: &TikTokAccount, draft: &Draft, path: &Path, progress: &mut d
         let mut buf = vec![0u8; len as usize];
         file.seek(SeekFrom::Start(start)).map_err(|e| e.to_string())?;
         file.read_exact(&mut buf).map_err(|e| e.to_string())?;
-        ag.put(&upload_url).set("Content-Type", mime).set("Content-Range", &format!("bytes {start}-{}/{total}", start + len - 1)).send_bytes(&buf).map_err(api_error)?;
+        let range = format!("bytes {start}-{}/{total}", start + len - 1);
+        retrying("caricamento del video", || ag.put(&upload_url).set("Content-Type", mime).set("Content-Range", &range).send_bytes(&buf))?;
         start += len;
         progress(0.9 * start as f32 / total as f32);
     }
