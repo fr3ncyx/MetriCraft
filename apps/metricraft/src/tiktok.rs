@@ -45,7 +45,7 @@ pub fn privacy_label(v: &str) -> &'static str {
 
 fn explain(code: &str, msg: &str) -> String {
     let hint = match code {
-        "unaudited_client_can_only_post_to_private_accounts" => " (l'app non è ancora verificata da TikTok: finché non lo è si può pubblicare solo con «Solo io»)",
+        "unaudited_client_can_only_post_to_private_accounts" => " (l'app non è ancora verificata da TikTok: finché non lo è si può pubblicare solo da un account TikTok impostato come PRIVATO, con «Solo io». Su TikTok: Profilo → Impostazioni e privacy → Privacy → Account privato)",
         "access_token_invalid" | "access_token_expired" | "invalid_grant" => " (ricollega TikTok dalla scheda Account)",
         "scope_not_authorized" => " (manca un permesso: ricollega TikTok dalla scheda Account)",
         "spam_risk_too_many_posts" | "spam_risk_user_banned_from_posting" | "rate_limit_exceeded" => " (limite di pubblicazioni raggiunto: riprova più tardi)",
@@ -338,7 +338,7 @@ mod tests {
     #[test]
     fn errors_are_explained() {
         let m = explain("unaudited_client_can_only_post_to_private_accounts", "x");
-        assert!(m.contains("Solo io"));
+        assert!(m.contains("PRIVATO"));
         assert_eq!(data(serde_json::json!({"data": {"a": 1}, "error": {"code": "ok"}})).unwrap()["a"], 1);
         assert!(data(serde_json::json!({"error": {"code": "access_token_invalid", "message": "bad"}})).is_err());
     }

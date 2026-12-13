@@ -638,7 +638,7 @@ impl MetriCraft {
         ui.add_space(4.0);
         let terms = if o.commercial && o.branded { "Pubblicando accetti la Branded Content Policy e la Music Usage Confirmation di TikTok." } else { "Pubblicando accetti la Music Usage Confirmation di TikTok." };
         ui.label(RichText::new(terms).small().color(p.text_dim));
-        ui.label(RichText::new("Dopo il caricamento TikTok può impiegare qualche minuto a elaborare il video. Finché l'app non è verificata da TikTok, i post sono visibili solo a te.").small().color(p.text_dim));
+        ui.label(RichText::new("Dopo il caricamento TikTok può impiegare qualche minuto a elaborare il video. Finché l'app non è verificata da TikTok si può pubblicare solo da un account TikTok privato, e i post sono visibili solo a te.").small().color(p.text_dim));
     }
 
     fn platform_chip(&mut self, ui: &mut Ui, pf: Platform) {
