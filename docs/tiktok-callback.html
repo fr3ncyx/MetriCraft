@@ -1,0 +1,14 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MetriCraft – TikTok</title>
+<style>body{font:16px/1.6 system-ui,Segoe UI,sans-serif;max-width:560px;margin:18vh auto;padding:0 20px;text-align:center;color:#1c1c20}</style></head>
+<body>
+<h2>MetriCraft</h2>
+<p id="m">Connecting your TikTok account to MetriCraft… / Collego l'account TikTok a MetriCraft…</p>
+<p style="color:#666;font-size:14px">This page only passes the sign-in result to the MetriCraft app running on your own PC. Nothing is stored or sent anywhere else.<br>Questa pagina passa solo l'esito dell'accesso all'app MetriCraft in esecuzione sul tuo PC. Non salva né invia nulla altrove.</p>
+<script>
+  // Il codice di accesso viene inoltrato al programma, in ascolto solo su questo computer.
+  var q = location.search.replace(/^\?/, '');
+  if (q) { location.replace('http://127.0.0.1:41879/?' + q); }
+  else { document.getElementById('m').textContent = 'Open MetriCraft and press “Collega TikTok” (Connect TikTok). / Apri MetriCraft e premi «Collega TikTok».'; }
+</script>
+</body></html>

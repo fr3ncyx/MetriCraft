@@ -13,16 +13,16 @@ use std::time::{Duration, Instant};
 const SCOPE: &str = "https://www.googleapis.com/auth/youtube.upload";
 const CHUNK: usize = 8 * 1024 * 1024;
 
-fn agent() -> Result<ureq::Agent, String> {
+pub(crate) fn agent() -> Result<ureq::Agent, String> {
     let tls = native_tls::TlsConnector::new().map_err(|e| e.to_string())?;
     Ok(ureq::AgentBuilder::new().tls_connector(Arc::new(tls)).timeout_connect(Duration::from_secs(20)).timeout_read(Duration::from_secs(120)).timeout_write(Duration::from_secs(120)).user_agent("MetriCraft").build())
 }
 
-fn pct(s: &str) -> String {
+pub(crate) fn pct(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
-fn random_bytes(n: usize) -> Vec<u8> {
+pub(crate) fn random_bytes(n: usize) -> Vec<u8> {
     use std::hash::{BuildHasher, Hasher, RandomState};
     let mut out = Vec::new();
     while out.len() < n {
@@ -53,7 +53,7 @@ fn api_error(e: ureq::Error) -> String {
     }
 }
 
-fn open_browser(url: &str) {
+pub(crate) fn open_browser(url: &str) {
     // eframe è compilato senza la funzione «links»: il browser predefinito si apre tramite Windows.
     let mut c = std::process::Command::new("rundll32");
     c.args(["url.dll,FileProtocolHandler", url]);

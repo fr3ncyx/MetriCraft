@@ -92,17 +92,22 @@ impl Default for YouTubeOpts {
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct TikTokOpts {
-    pub privacy: Privacy,
+    /// Valore di TikTok (PUBLIC_TO_EVERYONE, SELF_ONLY…); vuoto finché l'utente non sceglie.
+    pub privacy: String,
     pub comments: bool,
     pub duet: bool,
     pub stitch: bool,
     pub ai_generated: bool,
+    /// «Divulgazione dei contenuti»: se attiva va scelto almeno uno fra i due tipi.
     pub commercial: bool,
+    pub your_brand: bool,
+    pub branded: bool,
 }
 
+// Le regole di TikTok vogliono tutto spento finché l'utente non sceglie.
 impl Default for TikTokOpts {
     fn default() -> Self {
-        Self { privacy: Privacy::Public, comments: true, duet: true, stitch: true, ai_generated: false, commercial: false }
+        Self { privacy: String::new(), comments: false, duet: false, stitch: false, ai_generated: false, commercial: false, your_brand: false, branded: false }
     }
 }
 
@@ -173,6 +178,18 @@ impl Draft {
             let t = self.youtube.title.trim();
             if t.is_empty() || t.chars().count() > 100 || t.contains(['<', '>']) {
                 e.push((Platform::YouTube, "Il titolo dello short è obbligatorio e deve contenere meno di 100 caratteri. I caratteri < o > non sono consentiti.".into()));
+            }
+        }
+        if self.is_on(Platform::TikTok) {
+            let t = &self.tiktok;
+            if t.privacy.is_empty() {
+                e.push((Platform::TikTok, "TikTok: scegli chi può vedere il post.".into()));
+            }
+            if t.commercial && !t.your_brand && !t.branded {
+                e.push((Platform::TikTok, "TikTok: con i contenuti commerciali scegli «Il tuo brand» o «Contenuto di marca».".into()));
+            }
+            if t.commercial && t.branded && t.privacy == "SELF_ONLY" {
+                e.push((Platform::TikTok, "TikTok: i contenuti di marca non possono essere privati.".into()));
             }
         }
         if !self.when.trim().is_empty() && (parse_when(&self.when).is_none() || is_past(&self.when)) {

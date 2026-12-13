@@ -4,6 +4,7 @@ mod instagram;
 mod model;
 mod store;
 mod thumb;
+mod tiktok;
 mod youtube;
 
 use craft_theme::{ACCENT_METRICRAFT as ACCENT, Palette};
@@ -29,6 +30,8 @@ enum Msg {
     Progress(Platform, f32),
     Done(Platform, String),
     Failed(Platform, String),
+    /// Account TikTok con i token rinnovati durante la pubblicazione, da salvare.
+    TikTokAccount(store::TikTokAccount),
 }
 
 const APP: &str = "MetriCraft";
@@ -79,6 +82,11 @@ struct MetriCraft {
     ig_manual_id: String,
     ig_msg: Option<(bool, String)>,
     account_msg: Option<(bool, String)>,
+    tt_connect_rx: Option<Receiver<Result<store::TikTokAccount, String>>>,
+    tt_msg: Option<(bool, String)>,
+    tt_creator: Option<tiktok::Creator>,
+    tt_creator_rx: Option<Receiver<Result<(tiktok::Creator, store::TikTokAccount), String>>>,
+    tt_creator_err: Option<String>,
     jobs: Vec<(Platform, JobState)>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
@@ -105,7 +113,7 @@ impl MetriCraft {
             draft.youtube.title = v.file_stem().map(|n| n.to_string_lossy().chars().take(100).collect()).unwrap_or_default();
             draft.video = Some(v);
         }
-        Self { draft, logo, preview: Platform::YouTube, open: Some(Platform::YouTube), message: None, accounts: Accounts::load(), view: View::Compose, connect_rx: None, ig_rx: None, ig_manual_id: String::new(), ig_msg: None, account_msg: None, jobs: Vec::new(), tx, rx, thumb: None, thumb_path: None, thumb_rx: None }
+        Self { draft, logo, preview: Platform::YouTube, open: Some(Platform::YouTube), message: None, accounts: Accounts::load(), view: View::Compose, connect_rx: None, ig_rx: None, ig_manual_id: String::new(), ig_msg: None, account_msg: None, tt_connect_rx: None, tt_msg: None, tt_creator: None, tt_creator_rx: None, tt_creator_err: None, jobs: Vec::new(), tx, rx, thumb: None, thumb_path: None, thumb_rx: None }
     }
 
     fn top_bar(&mut self, ui: &mut Ui) {
@@ -175,7 +183,38 @@ impl MetriCraft {
                 Err(e) => (false, e),
             });
         }
-        if self.ig_rx.is_some() {
+        if let Some(rx) = &self.tt_connect_rx
+            && let Ok(r) = rx.try_recv()
+        {
+            self.tt_connect_rx = None;
+            self.tt_msg = Some(match r {
+                Ok(acc) => {
+                    let name = acc.display_name.clone();
+                    self.accounts.tiktok = acc;
+                    self.tt_creator = None;
+                    self.tt_creator_err = None;
+                    match self.accounts.save() {
+                        Ok(()) => (true, format!("TikTok collegato{}.", if name.is_empty() { String::new() } else { format!(" ({name})") })),
+                        Err(e) => (false, format!("Collegato, ma non riesco a salvare: {e}")),
+                    }
+                }
+                Err(e) => (false, e),
+            });
+        }
+        if let Some(rx) = &self.tt_creator_rx
+            && let Ok(r) = rx.try_recv()
+        {
+            self.tt_creator_rx = None;
+            match r {
+                Ok((c, acc)) => {
+                    self.tt_creator = Some(c);
+                    self.accounts.tiktok = acc;
+                    let _ = self.accounts.save();
+                }
+                Err(e) => self.tt_creator_err = Some(e),
+            }
+        }
+        if self.ig_rx.is_some() || self.tt_connect_rx.is_some() || self.tt_creator_rx.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
         if self.draft.video != self.thumb_path {
@@ -209,6 +248,11 @@ impl MetriCraft {
                 Msg::Progress(pf, f) => (pf, JobState::Progress(f)),
                 Msg::Done(pf, u) => (pf, JobState::Done(u)),
                 Msg::Failed(pf, e) => (pf, JobState::Failed(e)),
+                Msg::TikTokAccount(acc) => {
+                    self.accounts.tiktok = acc;
+                    let _ = self.accounts.save();
+                    continue;
+                }
             };
             if let Some(j) = self.jobs.iter_mut().find(|j| j.0 == pf) {
                 j.1 = st;
@@ -323,7 +367,33 @@ impl MetriCraft {
                     });
                 }
                 Platform::Instagram => *st = JobState::Failed("Instagram non è collegato: apri la scheda Account.".into()),
-                other => *st = JobState::Failed(format!("{} non è ancora collegabile in questa versione.", other.name())),
+                Platform::TikTok if self.accounts.tiktok.connected() => {
+                    let (acc, draft, tx, video) = (self.accounts.tiktok.clone(), self.draft.clone(), self.tx.clone(), video.clone());
+                    std::thread::spawn(move || {
+                        // TikTok non ha una programmazione propria: l'app aspetta l'ora scelta (deve restare aperta).
+                        if let Some(at) = model::when_local(&draft.when) {
+                            while chrono::Local::now() < at {
+                                std::thread::sleep(std::time::Duration::from_secs(1));
+                            }
+                        }
+                        let tx2 = tx.clone();
+                        let mut last = -1.0f32;
+                        let r = tiktok::publish(&acc, &draft, &video, &mut |f| {
+                            if f - last >= 0.01 || f >= 1.0 {
+                                last = f;
+                                let _ = tx2.send(Msg::Progress(Platform::TikTok, f));
+                            }
+                        });
+                        let _ = tx.send(match r {
+                            Ok((m, acc)) => {
+                                let _ = tx.send(Msg::TikTokAccount(acc));
+                                Msg::Done(Platform::TikTok, m)
+                            }
+                            Err(e) => Msg::Failed(Platform::TikTok, e),
+                        });
+                    });
+                }
+                Platform::TikTok => *st = JobState::Failed("TikTok non è collegato: apri la scheda Account.".into()),
             }
         }
     }
@@ -430,16 +500,145 @@ impl MetriCraft {
         ui.add_space(8.0);
         self.instagram_card(ui);
         ui.add_space(8.0);
-        for (name, note) in [("TikTok", "In arrivo: serve prima l'app su TikTok for Developers.")] {
-            Frame::new().fill(p.panel_raised).stroke(Stroke::new(1.0, p.border)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(14)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(name).strong().size(16.0));
-                    ui.label(RichText::new(note).color(p.text_dim));
-                });
+        self.tiktok_card(ui);
+    }
+
+    fn tiktok_card(&mut self, ui: &mut Ui) {
+        let p = pal();
+        Frame::new().fill(p.panel_raised).stroke(Stroke::new(1.0, p.border)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(14)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("TikTok").strong().size(16.0));
+                let a = &self.accounts.tiktok;
+                let (txt, col) = if a.connected() { (format!("Collegato{}", if a.display_name.is_empty() { String::new() } else { format!(" · {}", a.display_name) }), Color32::from_rgb(0x2e, 0xa0, 0x5a)) } else { ("Non collegato".to_string(), p.text_dim) };
+                ui.label(RichText::new(txt).color(col));
             });
+            ui.add_space(6.0);
+            let busy = self.tt_connect_rx.is_some();
+            egui::Grid::new("tt_acc").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
+                ui.label("Chiave client");
+                ui.add(egui::TextEdit::singleline(&mut self.accounts.tiktok.client_key).desired_width(420.0).hint_text("la «Client key» del portale TikTok for Developers"));
+                ui.end_row();
+                ui.label("Segreto client");
+                ui.add(egui::TextEdit::singleline(&mut self.accounts.tiktok.client_secret).password(true).desired_width(420.0));
+                ui.end_row();
+                ui.label("Redirect URI");
+                ui.add(egui::TextEdit::singleline(&mut tiktok::REDIRECT.to_string()).desired_width(420.0));
+                ui.end_row();
+            });
+            ui.label(RichText::new("Il Redirect URI va registrato tale e quale nell'app su TikTok for Developers.").small().color(p.text_dim));
             ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let label = if busy { "In attesa del browser…" } else if self.accounts.tiktok.connected() { "Ricollega" } else { "Collega TikTok" };
+                if ui.add_enabled(!busy, egui::Button::new(RichText::new(label).color(Color32::from_rgb(0x1a, 0x1c, 0x10))).fill(ACCENT).min_size(vec2(150.0, 30.0))).clicked() {
+                    let (key, sec) = (self.accounts.tiktok.client_key.clone(), self.accounts.tiktok.client_secret.clone());
+                    let (tx, rx) = channel();
+                    self.tt_connect_rx = Some(rx);
+                    self.tt_msg = None;
+                    let _ = self.accounts.save();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(tiktok::connect(&key, &sec));
+                    });
+                }
+                if self.accounts.tiktok.connected() && ui.button("Scollega").clicked() {
+                    let (k, s) = (self.accounts.tiktok.client_key.clone(), self.accounts.tiktok.client_secret.clone());
+                    self.accounts.tiktok = store::TikTokAccount { client_key: k, client_secret: s, ..Default::default() };
+                    self.tt_creator = None;
+                    let _ = self.accounts.save();
+                    self.tt_msg = Some((true, "TikTok scollegato.".into()));
+                }
+            });
+            if busy {
+                ui.label(RichText::new("Completa l'accesso nella finestra del browser, poi torna qui.").small().color(p.text_dim));
+            }
+            if let Some((ok, m)) = &self.tt_msg {
+                ui.label(RichText::new(m).color(if *ok { Color32::from_rgb(0x2e, 0xa0, 0x5a) } else { Color32::from_rgb(0xe8, 0x6a, 0x6a) }));
+            }
+        });
+    }
+
+    /// Carica nome e opzioni del profilo TikTok (una volta), serve per la sezione «Preimpostazioni TikTok».
+    fn load_tiktok_creator(&mut self) {
+        if !self.accounts.tiktok.connected() || self.tt_creator.is_some() || self.tt_creator_rx.is_some() || self.tt_creator_err.is_some() {
+            return;
         }
+        let acc = self.accounts.tiktok.clone();
+        let (tx, rx) = channel();
+        self.tt_creator_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(tiktok::creator(&acc));
+        });
+    }
+
+    fn tiktok_section(&mut self, ui: &mut Ui) {
+        let p = pal();
+        if !self.accounts.tiktok.connected() {
+            ui.label(RichText::new("TikTok non è collegato: apri la scheda Account.").color(p.text_dim));
+            return;
+        }
+        let Some(c) = self.tt_creator.clone() else {
+            if let Some(e) = self.tt_creator_err.clone() {
+                ui.label(RichText::new(e).color(Color32::from_rgb(0xe8, 0x6a, 0x6a)));
+                if ui.button("Riprova").clicked() {
+                    self.tt_creator_err = None;
+                }
+            } else {
+                ui.label(RichText::new("Carico le impostazioni del tuo profilo TikTok…").color(p.text_dim));
+            }
+            return;
+        };
+        let o = &mut self.draft.tiktok;
+        ui.label(RichText::new(format!("Pubblichi come: {}{}", c.nickname, if c.username.is_empty() { String::new() } else { format!(" (@{})", c.username) })).strong());
+        if c.max_duration_sec > 0 {
+            ui.label(RichText::new(format!("Durata massima del video sul tuo profilo: {} secondi.", c.max_duration_sec)).small().color(p.text_dim));
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label("Chi può visualizzare il tuo post?");
+            let shown = if o.privacy.is_empty() { "Seleziona…" } else { tiktok::privacy_label(&o.privacy) };
+            egui::ComboBox::from_id_salt("tt_priv").selected_text(shown).show_ui(ui, |ui| {
+                for opt in &c.privacy_options {
+                    // I contenuti di marca non possono essere privati.
+                    let blocked = o.commercial && o.branded && opt == "SELF_ONLY";
+                    ui.add_enabled_ui(!blocked, |ui| {
+                        ui.selectable_value(&mut o.privacy, opt.clone(), tiktok::privacy_label(opt));
+                    });
+                }
+            });
+        });
+        ui.add_space(4.0);
+        ui.label("Consenti agli utenti di:");
+        ui.horizontal(|ui| {
+            ui.add_enabled(!c.comment_disabled, egui::Checkbox::new(&mut o.comments, "Commentare"));
+            ui.add_enabled(!c.duet_disabled, egui::Checkbox::new(&mut o.duet, "Duetto"));
+            ui.add_enabled(!c.stitch_disabled, egui::Checkbox::new(&mut o.stitch, "Stitch"));
+        });
+        if c.comment_disabled || c.duet_disabled || c.stitch_disabled {
+            ui.label(RichText::new("Alcune opzioni sono disattivate nelle impostazioni del tuo profilo TikTok.").small().color(p.text_dim));
+        }
+        ui.add_space(4.0);
+        ui.checkbox(&mut o.commercial, "Divulgazione dei contenuti commerciali");
+        ui.label(RichText::new("Attiva se il video promuove un brand, un prodotto o un servizio (tuo o di terzi).").small().color(p.text_dim));
+        if o.commercial {
+            ui.indent("tt_comm", |ui| {
+                ui.checkbox(&mut o.your_brand, "Il tuo brand: promuovi la tua attività");
+                ui.checkbox(&mut o.branded, "Contenuto di marca: promuovi un altro brand o un terzo");
+                if o.branded && o.privacy == "SELF_ONLY" {
+                    o.privacy.clear();
+                }
+                let tag = match (o.your_brand, o.branded) {
+                    (_, true) => "Il video sarà etichettato «Collaborazione a pagamento».",
+                    (true, false) => "Il video sarà etichettato «Promozione».",
+                    _ => "Seleziona almeno un'opzione.",
+                };
+                ui.label(RichText::new(tag).small().color(p.text_dim));
+            });
+        }
+        ui.checkbox(&mut o.ai_generated, "Contenuto generato dall'IA");
+        ui.add_space(4.0);
+        let terms = if o.commercial && o.branded { "Pubblicando accetti la Branded Content Policy e la Music Usage Confirmation di TikTok." } else { "Pubblicando accetti la Music Usage Confirmation di TikTok." };
+        ui.label(RichText::new(terms).small().color(p.text_dim));
+        ui.label(RichText::new("Dopo il caricamento TikTok può impiegare qualche minuto a elaborare il video. Finché l'app non è verificata da TikTok, i post sono visibili solo a te.").small().color(p.text_dim));
     }
 
     fn platform_chip(&mut self, ui: &mut Ui, pf: Platform) {
@@ -538,20 +737,8 @@ impl MetriCraft {
             });
         }
         if self.draft.is_on(Platform::TikTok) {
-            self.section(ui, Platform::TikTok, |s, ui| {
-                let o = &mut s.draft.tiktok;
-                ui.horizontal(|ui| {
-                    ui.label("Chi può visualizzare il tuo post?");
-                    Self::privacy_combo(ui, "tt_priv", &mut o.privacy);
-                });
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut o.comments, "Consenti commenti");
-                    ui.checkbox(&mut o.duet, "Consenti il duetto");
-                    ui.checkbox(&mut o.stitch, "Consenti lo Stitch");
-                });
-                ui.checkbox(&mut o.ai_generated, "Contenuto generato dall'IA");
-                ui.checkbox(&mut o.commercial, "Contenuti commerciali");
-            });
+            self.load_tiktok_creator();
+            self.section(ui, Platform::TikTok, |s, ui| s.tiktok_section(ui));
         }
         if self.draft.is_on(Platform::YouTube) {
             self.section(ui, Platform::YouTube, |s, ui| {

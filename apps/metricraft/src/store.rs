@@ -31,6 +31,27 @@ impl InstagramAccount {
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
+pub struct TikTokAccount {
+    pub client_key: String,
+    pub client_secret: String,
+    pub access_token: String,
+    /// Scadenza dell'access token (secondi Unix).
+    #[serde(default)]
+    pub access_expires: i64,
+    pub refresh_token: String,
+    pub open_id: String,
+    /// Nome mostrato sul profilo TikTok collegato.
+    #[serde(default)]
+    pub display_name: String,
+}
+
+impl TikTokAccount {
+    pub fn connected(&self) -> bool {
+        !self.refresh_token.is_empty() && !self.open_id.is_empty()
+    }
+}
+
+#[derive(Default, Clone, Serialize, Deserialize)]
 pub struct Accounts {
     #[serde(default)]
     pub instagram: InstagramAccount,
@@ -39,6 +60,8 @@ pub struct Accounts {
     pub handle: String,
     #[serde(default)]
     pub youtube: YouTubeAccount,
+    #[serde(default)]
+    pub tiktok: TikTokAccount,
 }
 
 fn path() -> Option<PathBuf> {
