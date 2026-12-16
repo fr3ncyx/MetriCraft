@@ -14,7 +14,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// Da registrare tale e quale fra i «Redirect URI» dell'app su TikTok for Developers.
-pub const REDIRECT: &str = "https://fr3ncyx.github.io/MetriCraft/tiktok-callback.html";
+pub const REDIRECT: &str = "https://metricraft.github.io/tiktok-callback.html";
 /// Porta locale a cui la pagina di ritorno inoltra il codice.
 const LOCAL_PORT: u16 = 41879;
 const SCOPE: &str = "user.info.basic,video.publish";
